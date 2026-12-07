@@ -1,0 +1,562 @@
+#!/usr/bin/env bash
+
+set -u
+
+# check_ping — portable host/port availability monitor
+
+RED=$'\033[0;31m●\033[0m'
+GREEN=$'\033[0;32m●\033[0m'
+C_RED=$'\033[0;31m'
+C_GREEN=$'\033[0;32m'
+C_YELLOW=$'\033[0;33m'
+C_RESET=$'\033[0m'
+
+# defaults
+MODE="ping"            # "ping", "port" or "mtr"
+PORT=""
+MTR_MODE=0
+MONITORING=0
+INTERVAL=1              # poll every N seconds
+ALERT_INTERVAL=300      # alert interval in seconds
+TIMEOUT=2               # timeout for check in seconds
+SAY=1                   # use `say` for audible notifications on macOS
+LOGFILE=""
+HOOK=""
+CONSECUTIVE_FAILS=3    # number of consecutive failures to mark offline (default 3)
+RECOVERY_SUCCESSES=1   # consecutive successes to mark online (default 1)
+MTR_COUNT=100          # number of packets for mtr mode (default 100)
+NORMAL_EXIT=0           # set to 1 before intentional exit to suppress trap message
+
+IS_TTY=0
+[ -t 1 ] && IS_TTY=1
+DASHBOARD_INITIALIZED=0
+DASHBOARD_LINES=3
+
+# detect OS for native ping timeout flag
+OS_TYPE="$(uname -s)"
+
+# detect GNU timeout command
+HAS_TIMEOUT=0
+command -v timeout >/dev/null 2>&1 && HAS_TIMEOUT=1
+
+usage() {
+        local exit_code=${1:-1}
+        cat <<EOF
+Usage: $0 [-w] [-p port] [-m] [-i interval] [-a alert_seconds] [-t timeout] [-l logfile] host
+       $0 -M [-n packets] host
+
+    -w            Check Windows port (3389)
+    -p port       Check specific port (enables port mode)
+    -M            Run mtr with live progress table (result stays on screen), then exit
+    -n packets    Number of mtr packets per hop (default: 100)
+    -m            Monitoring mode (do not exit on first success)
+    -i seconds    Poll interval in seconds (default: 1)
+    -a seconds    Alert interval in seconds (default: 300)
+    -t seconds    Timeout for individual check in seconds (default: 2)
+    -l file       Log output to file (also printed to stdout)
+    -c num        Consecutive failures to mark offline (default: 3)
+    -r num        Consecutive successes to mark online (default: 1)
+    -x script     Shell hook to run on state change (path to script)
+    -h            Show this help message (English)
+    host          IP address or hostname to check
+EOF
+        exit "$exit_code"
+}
+
+# parse options
+while getopts ":wp:Mmn:i:a:t:l:hc:r:x:" opt; do
+    case "$opt" in
+        w)
+            MODE="port"
+            PORT=3389
+            ;;
+        p)
+            MODE="port"
+            PORT="$OPTARG"
+            ;;
+        M)
+            MODE="mtr"
+            MTR_MODE=1
+            ;;
+        n)
+            MTR_COUNT="$OPTARG"
+            ;;
+        m)
+            MONITORING=1
+            ;;
+        i)
+            INTERVAL="$OPTARG"
+            ;;
+        a)
+            ALERT_INTERVAL="$OPTARG"
+            ;;
+        t)
+            TIMEOUT="$OPTARG"
+            ;;
+        l)
+            LOGFILE="$OPTARG"
+            ;;
+        c)
+            CONSECUTIVE_FAILS="$OPTARG"
+            ;;
+        r)
+            RECOVERY_SUCCESSES="$OPTARG"
+            ;;
+        x)
+            HOOK="$OPTARG"
+            ;;
+        h)
+            usage 0
+            ;;
+        :|\?)
+            usage 1
+            ;;
+    esac
+done
+shift $((OPTIND-1))
+
+# validate numeric parameters
+for _var_name in INTERVAL ALERT_INTERVAL TIMEOUT CONSECUTIVE_FAILS RECOVERY_SUCCESSES MTR_COUNT; do
+    _val="${!_var_name}"
+    if ! [[ "$_val" =~ ^[1-9][0-9]*$ ]]; then
+        case "$_var_name" in
+            INTERVAL)           _flag="-i" ;;
+            ALERT_INTERVAL)     _flag="-a" ;;
+            TIMEOUT)            _flag="-t" ;;
+            CONSECUTIVE_FAILS)  _flag="-c" ;;
+            RECOVERY_SUCCESSES) _flag="-r" ;;
+            MTR_COUNT)          _flag="-n" ;;
+        esac
+        echo "Error: $_flag must be a positive integer (got: '$_val')." >&2
+        usage 1
+    fi
+done
+unset _var_name _val _flag
+
+if [ -n "$PORT" ]; then
+    if ! [[ "$PORT" =~ ^[1-9][0-9]*$ ]] || [ "$PORT" -gt 65535 ]; then
+        echo "Error: -p port must be an integer between 1 and 65535 (got: '$PORT')." >&2
+        usage 1
+    fi
+fi
+
+if [ "$MTR_MODE" -eq 1 ] && [ -n "$PORT" ]; then
+    echo "Error: -M (mtr mode) cannot be combined with -w/-p." >&2
+    usage 1
+fi
+
+if [ $# -lt 1 ]; then
+    echo "Error: host not specified."
+    usage 1
+fi
+
+SERVER_IP="$1"
+
+if [ -n "$HOOK" ] && [ ! -f "$HOOK" ]; then
+    echo "Error: hook script not found: '$HOOK'" >&2
+    usage 1
+fi
+
+# PID file to avoid duplicate instances
+sanitize() {
+    echo "$1" | sed 's/[^A-Za-z0-9]/_/g'
+}
+SANITIZED_HOST=$(sanitize "$SERVER_IP")
+PIDFILE="/tmp/check_ping_${SANITIZED_HOST}.pid"
+if [ -f "$PIDFILE" ]; then
+    existing_pid=$(cat "$PIDFILE" 2>/dev/null || true)
+    if [ -n "$existing_pid" ] && kill -0 "$existing_pid" 2>/dev/null; then
+        echo "Another instance is already running (PID $existing_pid). Exiting."
+        exit 1
+    else
+        rm -f "$PIDFILE" || true
+    fi
+fi
+printf "%s" "$$" > "$PIDFILE"
+trap 'rm -f "$PIDFILE" >/dev/null 2>&1 || true; [ "$NORMAL_EXIT" -eq 0 ] && printf "\nExiting...\n"; exit 0' INT TERM EXIT
+
+# utilities
+HAS_NC=0
+command -v nc >/dev/null 2>&1 && HAS_NC=1
+
+command -v say >/dev/null 2>&1 || SAY=0
+
+log() {
+    local ts msg
+    ts=$(date +"%Y-%m-%d %H:%M:%S")
+    msg=$(printf "%s %s\n" "$ts" "$1")
+    if [ -n "$LOGFILE" ]; then
+        printf "%s\n" "$msg" >> "$LOGFILE"
+    fi
+    clear_dashboard
+    printf "%s\n" "$msg"
+}
+
+fmt_seconds() {
+    local s=$1
+    printf "%02d:%02d:%02d" "$((s/3600))" "$(((s%3600)/60))" "$((s%60))"
+}
+
+clear_dashboard() {
+    [ "$IS_TTY" -eq 1 ] && [ "$DASHBOARD_INITIALIZED" -eq 1 ] || return 0
+    printf '\033[%dA\r\033[J' "$DASHBOARD_LINES"
+    DASHBOARD_INITIALIZED=0
+}
+
+draw_dashboard() {
+    local current_time="$1" state_disp state_since cur_down
+
+    if [ "$STATE" = "offline" ]; then
+        state_disp="${C_RED}● OFFLINE${C_RESET}   "
+        state_since="$OFFLINE_SINCE_FMT"
+    elif [ "$STATE" = "online" ]; then
+        state_disp="${C_GREEN}● ONLINE${C_RESET}    "
+        state_since="—"
+    else
+        state_disp="${C_YELLOW}○ CHECKING${C_RESET}  "
+        state_since="—"
+    fi
+
+    cur_down="—"
+    if [ "$STATE" = "offline" ] && [ "$OFFLINE_SINCE" -ne 0 ]; then
+        cur_down=$(fmt_seconds $((now - OFFLINE_SINCE)))
+    fi
+
+    if [ "$DASHBOARD_INITIALIZED" -eq 1 ]; then
+        printf '\033[%dA' "$DASHBOARD_LINES"
+    fi
+
+    printf '\r\033[2K  Host:  %-22s Mode: %-6s %s\n' \
+        "$SERVER_IP${PORT:+:$PORT}" "$MODE" "$current_time"
+    printf '\r\033[2K  State: %s Since: %s\n' \
+        "$state_disp" "$state_since"
+    printf '\r\033[2K  Down:  %-12s Total: %-12s Checks: %d\n' \
+        "$cur_down" "$(fmt_seconds "$TOTAL_UNREACHABLE")" "$TOTAL_CHECKS"
+
+    DASHBOARD_INITIALIZED=1
+}
+
+run_with_timeout() {
+    # run command with timeout. Uses GNU timeout if available, otherwise polls with 0.2s granularity
+    if [ "$HAS_TIMEOUT" -eq 1 ]; then
+        timeout "$TIMEOUT" "$@"
+        return $?
+    fi
+    "$@" &
+    local pid=$!
+    local waited=0
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$waited" -ge "$((TIMEOUT * 5))" ]; then
+            kill "$pid" 2>/dev/null || true
+            sleep 0.1
+            kill -9 "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            return 124
+        fi
+        sleep 0.2
+        waited=$((waited+1))
+    done
+    wait "$pid"
+    return $?
+}
+
+check_availability() {
+    if [ "$MODE" = "port" ]; then
+        if [ "$HAS_NC" -eq 1 ]; then
+            nc -z -w "$TIMEOUT" "$SERVER_IP" "$PORT" >/dev/null 2>&1
+            return $?
+        else
+            # fallback: /dev/tcp in a subshell; pass host/port as positional args to avoid injection
+            run_with_timeout bash -c 'cat < /dev/tcp/"$1"/"$2" >/dev/null 2>&1' _ "$SERVER_IP" "$PORT"
+            return $?
+        fi
+    else
+        # use ping's native timeout flag (macOS: -t, Linux: -W)
+        if [ "$OS_TYPE" = "Darwin" ]; then
+            ping -c 1 -t "$TIMEOUT" "$SERVER_IP" >/dev/null 2>&1
+        else
+            ping -c 1 -W "$TIMEOUT" "$SERVER_IP" >/dev/null 2>&1
+        fi
+        return $?
+    fi
+}
+
+
+run_hook() {
+    if [ -z "$HOOK" ]; then
+        return 0
+    fi
+    # call hook in background with params: state host port total_unreachable
+    if [ -x "$HOOK" ]; then
+        "$HOOK" "$1" "$2" "$3" "$4" >/dev/null 2>&1 &
+    else
+        sh "$HOOK" "$1" "$2" "$3" "$4" >/dev/null 2>&1 &
+    fi
+}
+
+# mtr mode: live table parsed from the `mtr --raw` stream; the final
+# table stays on screen after mtr exits.
+if [ "$MODE" = "mtr" ]; then
+    if ! command -v mtr >/dev/null 2>&1; then
+        echo "Error: -M requires mtr, but it is not installed." >&2
+        NORMAL_EXIT=1
+        exit 1
+    fi
+    # mtr needs raw sockets — elevate via sudo when not already root
+    MTR_SUDO=""
+    if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+        MTR_SUDO="sudo"
+    fi
+
+    # per-hop stats collected from the raw stream
+    MTR_HOP_HOST=()
+    MTR_HOP_SENT=()
+    MTR_HOP_RECV=()
+    MTR_HOP_LAST=()
+    MTR_HOP_SUM=()
+    MTR_HOP_BEST=()
+    MTR_HOP_WRST=()
+    MTR_MAX_HOP=-1
+    MTR_TABLE_LINES=0
+
+    fmt_us() {
+        # microseconds -> "123.4" (milliseconds, one decimal)
+        local t10=$(( ${1:-0} / 100 ))
+        printf "%d.%d" $((t10 / 10)) $((t10 % 10))
+    }
+
+    mtr_process_line() {
+        # raw stream: "x <hop> <seq>" packet sent, "p <hop> <us>" reply,
+        # "h <hop> <ip>" host seen, "d <hop> <name>" DNS name resolved
+        local kind=$1 idx=$2 val=$3
+        [ -n "$idx" ] || return 0
+        case "$kind" in
+            x)
+                MTR_HOP_SENT[$idx]=$(( ${MTR_HOP_SENT[$idx]:-0} + 1 ))
+                [ "$idx" -gt "$MTR_MAX_HOP" ] && MTR_MAX_HOP=$idx
+                ;;
+            p)
+                MTR_HOP_RECV[$idx]=$(( ${MTR_HOP_RECV[$idx]:-0} + 1 ))
+                MTR_HOP_LAST[$idx]=$val
+                MTR_HOP_SUM[$idx]=$(( ${MTR_HOP_SUM[$idx]:-0} + val ))
+                if [ -z "${MTR_HOP_BEST[$idx]:-}" ] || [ "$val" -lt "${MTR_HOP_BEST[$idx]}" ]; then
+                    MTR_HOP_BEST[$idx]=$val
+                fi
+                if [ -z "${MTR_HOP_WRST[$idx]:-}" ] || [ "$val" -gt "${MTR_HOP_WRST[$idx]}" ]; then
+                    MTR_HOP_WRST[$idx]=$val
+                fi
+                ;;
+            h)
+                [ -z "${MTR_HOP_HOST[$idx]:-}" ] && MTR_HOP_HOST[$idx]=$val
+                ;;
+            d)
+                MTR_HOP_HOST[$idx]=$val
+                ;;
+        esac
+    }
+
+    mtr_print_table() {
+        # $1 — optional line prefix ("\r\033[2K" for in-place TTY redraw)
+        local pfx=${1:-} i host sent recv loss last avg best wrst
+        printf '%s  %-3s %-42s %4s %6s %8s %8s %8s %8s\n' "$pfx" \
+            "#" "Host" "Snt" "Loss%" "Last" "Avg" "Best" "Wrst"
+        for (( i=0; i<=MTR_MAX_HOP; i++ )); do
+            host=${MTR_HOP_HOST[$i]:-???}
+            sent=${MTR_HOP_SENT[$i]:-0}
+            recv=${MTR_HOP_RECV[$i]:-0}
+            loss=0
+            [ "$sent" -gt 0 ] && loss=$(( (sent - recv) * 100 / sent ))
+            last="—"; avg="—"; best="—"; wrst="—"
+            if [ "$recv" -gt 0 ]; then
+                last=$(fmt_us "${MTR_HOP_LAST[$i]:-0}")
+                avg=$(fmt_us $(( ${MTR_HOP_SUM[$i]:-0} / recv )))
+                best=$(fmt_us "${MTR_HOP_BEST[$i]:-0}")
+                wrst=$(fmt_us "${MTR_HOP_WRST[$i]:-0}")
+            fi
+            printf '%s  %-3d %-42s %4d %5d%% %7s %7s %7s %7s\n' "$pfx" \
+                $((i+1)) "$host" "$sent" "$loss" "$last" "$avg" "$best" "$wrst"
+        done
+    }
+
+    mtr_redraw() {
+        # move up by the height of the previous frame, then overwrite each
+        # line in place (the table only grows, so no clear-to-end is needed)
+        if [ "$MTR_TABLE_LINES" -gt 0 ]; then
+            printf '\033[%dA' "$MTR_TABLE_LINES"
+        fi
+        printf '\r\033[2K  %smtr -> %s%s  (%s, %s packets per hop)\n' \
+            "$C_GREEN" "$SERVER_IP" "$C_RESET" "$(date +%H:%M:%S)" "$MTR_COUNT"
+        mtr_print_table $'\r\033[2K'
+        printf '\r\033[2K  Progress: %d/%d\n' "${MTR_HOP_SENT[0]:-0}" "$MTR_COUNT"
+        # title + table header + rows + footer
+        MTR_TABLE_LINES=$((MTR_MAX_HOP + 4))
+    }
+
+    MTR_TMP=$(mktemp "${TMPDIR:-/tmp}/check_ping_mtr.XXXXXX")
+    mtr_pid=""
+    trap 'kill "$mtr_pid" 2>/dev/null; rm -f "$PIDFILE" "$MTR_TMP" >/dev/null 2>&1 || true; [ "$NORMAL_EXIT" -eq 0 ] && printf "\nExiting...\n"; exit 0' INT TERM EXIT
+
+    log "Starting mtr: host=$SERVER_IP, packets=$MTR_COUNT"
+    $MTR_SUDO mtr -l -c "$MTR_COUNT" "$SERVER_IP" > "$MTR_TMP" 2>/dev/null &
+    mtr_pid=$!
+
+    processed=0
+    while kill -0 "$mtr_pid" 2>/dev/null; do
+        total=$(wc -l < "$MTR_TMP" | tr -d ' ')
+        if [ "$total" -gt "$processed" ]; then
+            count=0
+            while IFS= read -r line; do
+                mtr_process_line $line
+                count=$((count+1))
+            done < <(tail -n +$((processed+1)) "$MTR_TMP")
+            # advance only by lines actually read (file may grow mid-batch)
+            processed=$((processed+count))
+            [ "$IS_TTY" -eq 1 ] && mtr_redraw
+        fi
+        sleep 0.2
+    done
+    wait "$mtr_pid"
+    mtr_code=$?
+    # drain lines written after the last poll
+    while IFS= read -r line; do mtr_process_line $line; done \
+        < <(tail -n +$((processed+1)) "$MTR_TMP")
+    rm -f "$MTR_TMP"
+
+    if [ "$IS_TTY" -eq 1 ]; then
+        mtr_redraw   # final state stays on screen
+    else
+        mtr_print_table
+    fi
+    log "mtr finished (exit code $mtr_code)."
+    NORMAL_EXIT=1
+    exit "$mtr_code"
+fi
+
+# state and statistics
+LAST_STATE="unknown"
+FIRST_CHECK=1
+OFFLINE_SINCE=0
+OFFLINE_SINCE_FMT="—"
+TOTAL_UNREACHABLE=0
+LAST_ALERT_TIME=0
+FAIL_COUNT=0
+SUCCESS_COUNT=0
+TOTAL_CHECKS=0
+
+START_TIME=$(date +%s)
+FORMATTED_START_TIME=$(date +"%Y-%m-%d %H:%M:%S")
+log "Script started at $FORMATTED_START_TIME. Host=$SERVER_IP, mode=$MODE${PORT:+, port=$PORT}"
+
+# Initial check — fast exit in one-shot mode, or seed counters for the loop
+check_availability
+_initial_code=$?
+if [ $_initial_code -eq 0 ] && [ "$MONITORING" -eq 0 ]; then
+    printf '\n%s Server is reachable: %s%s\n' "$GREEN" "$SERVER_IP" "${PORT:+:$PORT}"
+    log "Script finished. End time: $(date +"%Y-%m-%d %H:%M:%S"). Total downtime: $(fmt_seconds "$TOTAL_UNREACHABLE")."
+    NORMAL_EXIT=1
+    exit 0
+fi
+# Seed the counters so the loop threshold is accurate from the first iteration
+if [ $_initial_code -eq 0 ]; then
+    SUCCESS_COUNT=1
+else
+    FAIL_COUNT=1
+fi
+unset _initial_code
+
+while true; do
+    TOTAL_CHECKS=$((TOTAL_CHECKS+1))
+    now=$(date +%s)
+    check_availability
+    code=$?
+
+    if [ $code -eq 0 ]; then
+        SUCCESS_COUNT=$((SUCCESS_COUNT+1))
+        FAIL_COUNT=0
+    else
+        FAIL_COUNT=$((FAIL_COUNT+1))
+        SUCCESS_COUNT=0
+    fi
+
+    # determine new state based on thresholds
+    NEW_STATE="$LAST_STATE"
+    if [ $FAIL_COUNT -ge "$CONSECUTIVE_FAILS" ]; then
+        NEW_STATE="offline"
+    fi
+    if [ $SUCCESS_COUNT -ge "$RECOVERY_SUCCESSES" ]; then
+        NEW_STATE="online"
+    fi
+
+    # current effective state for display/alerts
+    STATE="$NEW_STATE"
+
+    if [ "$NEW_STATE" != "$LAST_STATE" ]; then
+        # Skip voice announcement on first state determination (from 'unknown')
+        SKIP_VOICE=0
+        if [ "$FIRST_CHECK" -eq 1 ] && [ "$LAST_STATE" = "unknown" ]; then
+            SKIP_VOICE=1
+            FIRST_CHECK=0
+        fi
+
+        if [ "$NEW_STATE" = "offline" ]; then
+            OFFLINE_SINCE=$now
+            OFFLINE_SINCE_FMT=$(date +"%H:%M:%S")
+            clear_dashboard
+            printf '\n%s Server is offline: %s%s\n' "$RED" "$SERVER_IP" "${PORT:+:$PORT}"
+            log "Server became unreachable: $SERVER_IP${PORT:+:$PORT}"
+            if [ "$SAY" -eq 1 ] && [ "$SKIP_VOICE" -eq 0 ]; then say "Server is offline" >/dev/null 2>&1 || true; fi
+            run_hook "offline" "$SERVER_IP" "$PORT" "$TOTAL_UNREACHABLE"
+        else
+            # transitioned to online
+            if [ "$OFFLINE_SINCE" -ne 0 ]; then
+                downtime=$((now - OFFLINE_SINCE))
+                TOTAL_UNREACHABLE=$((TOTAL_UNREACHABLE + downtime))
+            fi
+            OFFLINE_SINCE=0
+            OFFLINE_SINCE_FMT="—"
+            clear_dashboard
+            printf '\n%s Server is reachable: %s%s\n' "$GREEN" "$SERVER_IP" "${PORT:+:$PORT}"
+            log "Server became reachable: $SERVER_IP${PORT:+:$PORT}"
+            if [ "$SAY" -eq 1 ] && [ "$SKIP_VOICE" -eq 0 ]; then say "Server is online" >/dev/null 2>&1 || true; fi
+            run_hook "online" "$SERVER_IP" "$PORT" "$TOTAL_UNREACHABLE"
+            if [ "$MONITORING" -eq 0 ]; then
+                log "Script finished. End time: $(date +"%Y-%m-%d %H:%M:%S"). Total downtime: $(fmt_seconds "$TOTAL_UNREACHABLE")."
+                NORMAL_EXIT=1
+                exit 0
+            fi
+        fi
+        LAST_STATE="$NEW_STATE"
+    fi
+
+    # periodic alerts when offline
+    if [ "$STATE" = "offline" ]; then
+        if [ $((now - LAST_ALERT_TIME)) -ge "$ALERT_INTERVAL" ]; then
+            minutes=$(((now - OFFLINE_SINCE) / 60))
+            if [ "$minutes" -gt 0 ]; then
+                log "Server has been unreachable for ${minutes} minutes"
+                if [ "$SAY" -eq 1 ]; then say "${minutes} minutes" >/dev/null 2>&1 || true; fi
+            fi
+            LAST_ALERT_TIME=$now
+        fi
+    fi
+
+    # update status display
+    current_time=$(date +"%H:%M:%S")
+    if [ "$IS_TTY" -eq 1 ]; then
+        draw_dashboard "$current_time"
+    else
+        if [ "$STATE" = "offline" ] && [ "$OFFLINE_SINCE" -ne 0 ]; then
+            elapsed=$((now - OFFLINE_SINCE))
+            hours=$((elapsed / 3600))
+            minutes=$(((elapsed % 3600) / 60))
+            secs=$((elapsed % 60))
+            printf "\r%s [%s] Offline for %02d:%02d:%02d              " "$RED" "$current_time" "$hours" "$minutes" "$secs"
+        elif [ "$STATE" = "online" ]; then
+            printf "\r%s [%s] Server online (reachable)           " "$GREEN" "$current_time"
+        else
+            printf "\r[%s] Checking status...                    " "$current_time"
+        fi
+    fi
+
+    sleep "$INTERVAL"
+done

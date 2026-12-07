@@ -1,0 +1,37 @@
+#!/bin/bash
+
+data=$(curl -s https://ipinfo.io/json)
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "$data"
+  exit 0
+fi
+
+# Цвета (отключаются, если вывод не в терминал)
+if [ -t 1 ]; then
+  BOLD=$'\033[1m'; DIM=$'\033[2m'; CYAN=$'\033[36m'; RESET=$'\033[0m'
+else
+  BOLD=""; DIM=""; CYAN=""; RESET=""
+fi
+
+row() {
+  local icon="$1" key="$2" val="$3"
+  [ -z "$val" ] || [ "$val" = "null" ] && return
+  printf "  %s  %s%-9s%s %s\n" "$icon" "$DIM" "$key" "$RESET" "$val"
+}
+
+echo
+echo "  ${BOLD}${CYAN}🌐 My IP address information${RESET}"
+echo "  ${DIM}────────────────────────────${RESET}"
+
+row "📡" "IP"       "$(jq -r '.ip // empty' <<<"$data")"
+row "🏷 " "Hostname" "$(jq -r '.hostname // empty' <<<"$data")"
+row "🏙 " "City"     "$(jq -r '.city // empty' <<<"$data")"
+row "🗺 " "Region"   "$(jq -r '.region // empty' <<<"$data")"
+row "🌍" "Country"  "$(jq -r '.country // empty' <<<"$data")"
+row "📍" "Location" "$(jq -r '.loc // empty' <<<"$data")"
+row "🏢" "Org"      "$(jq -r '.org // empty' <<<"$data")"
+row "📮" "Postal"   "$(jq -r '.postal // empty' <<<"$data")"
+row "🕐" "Timezone" "$(jq -r '.timezone // empty' <<<"$data")"
+
+echo

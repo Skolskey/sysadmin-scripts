@@ -1,0 +1,336 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+IFS=$'\n\t'
+
+VERBOSE=0
+
+# -------- FLAGS (use getopts for extensibility) --------
+MAX_REDIRECTS=10
+CONNECT_TIMEOUT=8
+MAX_TIME=12
+MAX_BODY=5000000        # bigger bodies are files, not pages: stop after headers
+JOBS=10                 # parallel checks in batch mode
+
+URL_MODE=0
+LIST_FILE=""
+DRY_RUN=0
+CLIPBOARD=0
+INTERACTIVE=0
+
+usage() {
+  cat <<EOF
+Usage:
+  $0 [-v] domain ip        check one domain forced to an IP (parking detection)
+  $0 -u URL                check one URL, one tab-separated line of output
+  $0 [-n] -f FILE          extract every URL from raw text and check them all
+  cat text | $0 [-n]       same, reading the raw text from stdin
+  $0 [-n] -c               same, reading the raw text from the clipboard
+  $0 -i                    interactive menu
+
+  -n  dry run: only print the URLs extracted from the text
+  -v  verbose
+EOF
+}
+
+while getopts ":vuncif:" opt; do
+  case "$opt" in
+    v) VERBOSE=1 ;;
+    u) URL_MODE=1 ;;
+    n) DRY_RUN=1 ;;
+    c) CLIPBOARD=1 ;;
+    i) INTERACTIVE=1 ;;
+    f) LIST_FILE="$OPTARG" ;;
+    *) usage && exit 1 ;;
+  esac
+done
+shift $((OPTIND-1))
+
+# -------- INTERACTIVE MENU --------
+# Every action just re-runs this script, so the menu adds no checking logic of its own.
+# read -r takes links verbatim: no shell quoting, globbing or & trouble.
+if [[ $INTERACTIVE -eq 1 ]]; then
+  TTY_SAVED=$(stty -g)
+  trap 'stty "$TTY_SAVED"' EXIT
+  # drop keys typed (or pasted) ahead, so they can't act as menu choices
+  flush() { stty -icanon min 0 time 0; cat >/dev/null; stty "$TTY_SAVED"; }
+  pause() { flush; printf '\nPress any key... '; read -r -s -n 1 _ || exit 0; }
+  while true; do
+    clear
+    cat <<'MENU'
++------------------------------------------+
+|              check_abuse                 |
++------------------------------------------+
+|  1) Check one URL                        |
+|  2) Check domain / URL via IP            |
+|  3) Check group: paste text              |
+|  4) Check group: from clipboard          |
+|  5) Check group: from file               |
+|  q) Quit                                 |
++------------------------------------------+
+MENU
+    flush
+    read -r -s -n 1 -p '> ' choice || exit 0
+    echo "$choice"
+    case "$choice" in
+      1) read -r -p 'URL: ' u && [[ -n "$u" ]] && { printf '%s\n' "$u" | "$0"; } || true ;;
+      2) read -r -p 'Domain or URL: ' d && read -r -p 'IP: ' ip \
+           && [[ -n "$d" && -n "$ip" ]] && "$0" "$d" "$ip" || true ;;
+      3) echo 'Paste text (no Enter needed, starts after 1s of silence):'
+         # Non-canonical tty: the last line arrives without Enter.
+         # Block for the first byte, then read until a 1s gap ends the paste burst.
+         t=$(mktemp)
+         stty -icanon min 1 time 0; dd bs=1 count=1 2>/dev/null > "$t"
+         stty min 0 time 10; cat >> "$t"; stty "$TTY_SAVED"
+         echo; "$0" -f "$t" || true; rm -f "$t" ;;
+      4) "$0" -c || true ;;
+      5) read -r -e -p 'File: ' f && "$0" -f "${f/#\~/$HOME}" || true ;;
+      q|Q) exit 0 ;;
+      *) continue ;;
+    esac
+    pause
+  done
+fi
+
+# -c: take the links from the clipboard (no shell quoting needed)
+[[ $CLIPBOARD -eq 1 ]] && exec < <(pbpaste)
+
+# A lone URL (defanged or not) means -u
+[[ $# -eq 1 && "$1" =~ ^h[tx]{2}ps?: ]] && URL_MODE=1
+
+# -------- COLORS --------
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+GRAY='\033[0;37m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+log() {
+  if [[ ${VERBOSE:-0} -eq 1 ]]; then
+    printf "%b%s%b\n" "${BLUE}" "[DEBUG] $1" "${NC}"
+  fi
+}
+
+# -------- CONTENT ANALYZER --------
+analyze_content() {
+  local BODY_FILE="$1"
+  local SCORE=0
+  local SIZE LINK_COUNT SCRIPT_COUNT CSS_COUNT META_DESC TITLE
+
+  SIZE=$(wc -c < "$BODY_FILE" | tr -d ' ')
+  LINK_COUNT=$(grep -oi "<a " "$BODY_FILE" | wc -l || true)
+  SCRIPT_COUNT=$(grep -oi "<script" "$BODY_FILE" | wc -l || true)
+  CSS_COUNT=$(grep -oi "stylesheet" "$BODY_FILE" | wc -l || true)
+  META_DESC=$(grep -oi "meta name=\"description\"" "$BODY_FILE" || true)
+  TITLE=$(grep -i -m1 "<title>" "$BODY_FILE" | sed -E 's/.*<title>(.*)<\/title>.*/\1/i' || true)
+
+  # ----- PLUS -----
+  [[ $SIZE -gt 20000 ]] && SCORE=$((SCORE+2))
+  [[ $SCRIPT_COUNT -gt 0 ]] && SCORE=$((SCORE+1))
+  [[ $CSS_COUNT -gt 0 ]] && SCORE=$((SCORE+1))
+  [[ $LINK_COUNT -gt 5 ]] && SCORE=$((SCORE+1))
+  [[ -n "$TITLE" ]] && SCORE=$((SCORE+1))
+  [[ -n "$META_DESC" ]] && SCORE=$((SCORE+1))
+
+  # ----- MINUS -----
+  grep -qi "defaultwebpage.cgi" "$BODY_FILE" && SCORE=$((SCORE-5)) || true
+  grep -qi "plesk" "$BODY_FILE" && SCORE=$((SCORE-3)) || true
+  grep -qi "cpanel" "$BODY_FILE" && SCORE=$((SCORE-3)) || true
+  grep -qi "welcome to nginx" "$BODY_FILE" && SCORE=$((SCORE-3)) || true
+  grep -qi "apache2 ubuntu default" "$BODY_FILE" && SCORE=$((SCORE-3)) || true
+  grep -qi "parking" "$BODY_FILE" && SCORE=$((SCORE-4)) || true
+  grep -qi "index of /" "$BODY_FILE" && SCORE=$((SCORE-4)) || true
+  [[ $SIZE -lt 5000 ]] && SCORE=$((SCORE-2))
+
+  local STATUS
+  if [[ $SCORE -ge 3 ]]; then
+    STATUS="REAL_SITE"
+  elif [[ $SCORE -lt 0 ]]; then
+    STATUS="PARKING"
+  else
+    STATUS="UNKNOWN"
+  fi
+
+  printf "%s|%s|%s|%s|%s|%s" "$STATUS" "$SCORE" "$SIZE" "$LINK_COUNT" "$SCRIPT_COUNT" "$TITLE"
+}
+
+# -------- URL EXTRACTION --------
+# Undo defanging from abuse reports: hxxps://, [.], (.), [dot], [:]
+refang() {
+  sed -E 's#[hH][xX]{2}[pP]#http#g; s#\[\.\]|\(\.\)|\[dot\]#.#g; s#\[:\]#:#g'
+}
+
+# Pull every http(s) link out of arbitrary text, strip trailing punctuation, dedupe.
+extract_urls() {
+  { cat "$@" | refang | grep -Eo 'https?://[^[:space:]<>"]+' || true; } \
+    | sed 's/[],.;)]*$//' | sort -u
+}
+
+# -------- BATCH MODE: raw text in, one line per URL out --------
+if [[ -n "$LIST_FILE" || ( $URL_MODE -eq 0 && $# -eq 0 && ! -t 0 ) ]]; then
+  URLS=$(extract_urls ${LIST_FILE:+"$LIST_FILE"})
+  if [[ -z "$URLS" ]]; then
+    printf "%bNo URLs found in the input.%b\n" "$YELLOW" "$NC" >&2
+    exit 1
+  fi
+
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf '%s\n' "$URLS"
+    exit 0
+  fi
+
+  TMP_OUT=$(mktemp)
+  trap 'rm -f "$TMP_OUT"' EXIT
+
+  printf "%bChecking %s URLs (%s in parallel)%b\n\n" \
+    "$GRAY" "$(printf '%s\n' "$URLS" | wc -l | tr -d ' ')" "$JOBS" "$NC" >&2
+  printf "STATUS\tHTTP\tSIZE\tSCORE\tURL\tTITLE\n"
+
+  printf '%s\n' "$URLS" | xargs -P "$JOBS" -I{} "$0" -u {} | tee "$TMP_OUT"
+
+  printf "\n%bSummary:%b\n" "$GRAY" "$NC" >&2
+  awk -F'\t' '{c[$1]++} END {for (s in c) printf "  %-12s %s\n", s, c[s]}' "$TMP_OUT" >&2
+  exit 0
+fi
+
+# -------- SINGLE TARGET --------
+if [[ $URL_MODE -eq 1 ]]; then
+  TARGET=$(printf '%s' "${1-}" | refang)
+  [[ -z "$TARGET" ]] && { usage; exit 1; }
+else
+  DOMAIN=$(printf '%s' "${1-}" | refang)
+  IP="${2-}"
+  if [[ -z "$DOMAIN" || -z "$IP" ]]; then
+    usage
+    exit 1
+  fi
+  # Accept a full URL too: keep its path, pin only its host to the IP
+  if [[ "$DOMAIN" == *://* ]]; then
+    TARGET="$DOMAIN"
+    DOMAIN="${TARGET#*://}"; DOMAIN="${DOMAIN%%[/?#]*}"
+  else
+    TARGET="https://$DOMAIN"
+  fi
+  PORT=443; [[ "$TARGET" == http://* ]] && PORT=80
+  printf "%bChecking %s via %s%b\n\n" "$GRAY" "$DOMAIN" "$IP" "$NC"
+fi
+
+TMP_BODY=$(mktemp) TMP_HEADERS=$(mktemp)
+trap 'rm -f "$TMP_BODY" "$TMP_HEADERS"' EXIT
+
+# Many sites answer 403 with an anti-bot stub to a UA-less curl
+UA='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36'
+
+# ponytail: headers only; TLS/HTTP2 fingerprint still says curl — swap in curl-impersonate if Cloudflare keeps blocking
+CURL_BASE=(
+  curl -k -sS --show-error -L --compressed
+  --max-redirs "$MAX_REDIRECTS"
+  --connect-timeout "$CONNECT_TIMEOUT"
+  --max-time "$MAX_TIME"
+  --max-filesize "$MAX_BODY"
+  -A "$UA"
+  -H 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8'
+  -H 'Accept-Language: en-US,en;q=0.9,ru;q=0.8'
+  -H 'Upgrade-Insecure-Requests: 1'
+  -H 'sec-ch-ua: "Google Chrome";v="141", "Not?A_Brand";v="8", "Chromium";v="141"'
+  -H 'sec-ch-ua-mobile: ?0'
+  -H 'sec-ch-ua-platform: "macOS"'
+  -H 'Sec-Fetch-Dest: document'
+  -H 'Sec-Fetch-Mode: navigate'
+  -H 'Sec-Fetch-Site: none'
+  -H 'Sec-Fetch-User: ?1'
+)
+
+# Forced resolve only makes sense for the domain+ip mode
+[[ $URL_MODE -eq 0 ]] && CURL_BASE+=( --resolve "$DOMAIN:$PORT:$IP" )
+[[ $VERBOSE -eq 1 ]] && CURL_BASE+=( -v )
+
+log "Temp body: $TMP_BODY"
+log "Temp headers: $TMP_HEADERS"
+
+CURL_META=$("${CURL_BASE[@]}" \
+  -D "$TMP_HEADERS" \
+  -o "$TMP_BODY" \
+  -w '%{http_code}\t%{url_effective}' \
+  "$TARGET" 2> >( [[ $VERBOSE -eq 1 ]] && cat >&2 ) || true)
+
+HTTP_CODE=$(printf '%s' "$CURL_META" | cut -f1)
+FINAL_URL=$(printf '%s' "$CURL_META" | cut -f2)
+SERVER=$(grep -i "^server:" "$TMP_HEADERS" | tail -1 | cut -d' ' -f2- || true)
+REDIRECTS=$(grep -ic "^HTTP/" "$TMP_HEADERS" || true)
+REDIRECTS=$((REDIRECTS-1))
+
+CONTENT_TYPE=$(grep -i "^content-type:" "$TMP_HEADERS" | tail -1 | cut -d' ' -f2- | tr -d '\r' || true)
+
+# -------- ANALYZE --------
+ANALYSIS=$(analyze_content "$TMP_BODY")
+
+STATUS=$(echo "$ANALYSIS" | cut -d'|' -f1)
+SCORE=$(echo "$ANALYSIS" | cut -d'|' -f2)
+SIZE=$(echo "$ANALYSIS" | cut -d'|' -f3)
+LINKS=$(echo "$ANALYSIS" | cut -d'|' -f4)
+SCRIPTS=$(echo "$ANALYSIS" | cut -d'|' -f5)
+TITLE=$(echo "$ANALYSIS" | cut -d'|' -f6- | tr '\t' ' ')
+
+# Transport-level verdicts win over content scoring
+if [[ -z "$HTTP_CODE" || "$HTTP_CODE" == "000" ]]; then
+  STATUS="NO_RESPONSE"
+elif [[ "$HTTP_CODE" =~ ^(403|429|503)$ ]] && [[ "$SERVER" =~ ^(cloudflare|ddos-guard) ]]; then
+  # WAF challenge, not a removed page — needs a manual look
+  STATUS="BLOCKED_$HTTP_CODE"
+elif [[ "$HTTP_CODE" =~ ^(404|410)$ ]]; then
+  STATUS="REMOVED"
+elif (( HTTP_CODE >= 400 )); then
+  STATUS="DEAD_$HTTP_CODE"
+elif [[ -n "$CONTENT_TYPE" && ! "$CONTENT_TYPE" =~ (text/html|application/xhtml\+xml) ]]; then
+  # served file (mp3, zip, ...) = content still online
+  STATUS="NON_HTML"
+elif (( SIZE < 2000 )); then
+  # tiny "200 OK" stub ("Access denied"...) — not a 404, so the abuse still counts as unresolved
+  STATUS="STUB_200"
+elif [[ "${FINAL_URL%/}" != "${TARGET%/}" ]]; then
+  # page gone → site usually bounces to the index
+  STATUS="REDIRECTED"
+fi
+
+# -------- URL MODE: single line, machine-readable --------
+if [[ $URL_MODE -eq 1 ]]; then
+  printf "%s\t%s\t%s\t%s\t%s\t%s\n" \
+    "$STATUS" "${HTTP_CODE:-000}" "$SIZE" "$SCORE" "$TARGET" "$TITLE"
+  exit 0
+fi
+
+if [[ "$STATUS" == "NON_HTML" ]]; then
+  printf "Content-Type: %s\n" "$CONTENT_TYPE"
+  printf "%bNon-HTML content, skipping analysis.%b\n" "$YELLOW" "$NC"
+  exit 0
+fi
+
+# -------- OUTPUT --------
+printf "HTTP Code: %b%s%b\n" "$GREEN" "$HTTP_CODE" "$NC"
+printf "Redirects: %b%s%b\n" "$YELLOW" "$REDIRECTS" "$NC"
+printf "Server: %b%s%b\n" "$GRAY" "$SERVER" "$NC"
+printf "Size: %b%s bytes%b\n" "$GRAY" "$SIZE" "$NC"
+printf "Links: %b%s%b\n" "$GRAY" "$LINKS" "$NC"
+printf "Scripts: %b%s%b\n" "$GRAY" "$SCRIPTS" "$NC"
+printf "Title: %b%s%b\n\n" "$GRAY" "$TITLE" "$NC"
+
+if [[ "$STATUS" == "REAL_SITE" ]]; then
+  echo -e "${GREEN}✔ REAL SITE${NC} score=${SCORE}"
+elif [[ "$STATUS" == "PARKING" ]]; then
+  echo -e "${RED}✖ PARKING / DEFAULT${NC} score=${SCORE}"
+else
+  echo -e "${YELLOW}? ${STATUS}${NC} score=${SCORE}"
+fi
+
+# -------- DEBUG --------
+if [[ $VERBOSE -eq 1 ]]; then
+  printf "\n%b--- RAW HEADERS ---%b\n" "$BLUE" "$NC"
+  cat "$TMP_HEADERS"
+  printf "\n%b--- FIRST 500 BYTES ---%b\n" "$BLUE" "$NC"
+  head -c 500 "$TMP_BODY" || true
+  echo
+fi
+
+# cleanup is handled by trap EXIT
