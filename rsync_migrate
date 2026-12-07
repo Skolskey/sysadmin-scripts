@@ -1,0 +1,615 @@
+#!/bin/bash
+# =============================================================================
+# CDN Migration Script v2.1 (Fixed)
+# Runs on TARGET server, pulls data from SOURCE via rsync
+# Usage:
+#   ./migration.sh            - start migration
+#   ./migration.sh status     - show dashboard
+#   ./migration.sh --dry-run  - test connections and estimate sizes
+# =============================================================================
+
+# --- CONFIGURATION ---
+SOURCE_HOST="203.0.113.10"           # example address (RFC 5737), set your source server
+SOURCE_USER="root"
+SSH_KEY="/root/.ssh/id_rsa"
+SSH_PORT=22
+
+BASE_SRC="/var/www/user/data/www"
+BASE_DST="/var/www/user/data/www"
+
+DIRS=(
+    "cdn1.example.com"
+    "cdn2.example.com"
+    "cdn3.example.com"
+    "cdn4.example.com"
+)
+
+BWLIMIT=0                        # KB/s, 0 = unlimited
+HOUR_START=23                    # Start hour EET. Use 0 and 24 to allow 24/7 copying.
+HOUR_END=18                      # End hour EET. Current value means copying is paused from 18:00 to 23:00.
+TZ_NAME="Europe/Helsinki"        # EET with DST support
+FINAL_CHECKSUM=0                 # 1 = verify every file by checksum on pass 2. Much slower on large trees.
+
+SLACK_BASE=""                    # notification endpoint: GET ${SLACK_BASE}/<url-encoded message>; empty = off
+
+LOG_DIR="/var/log/cdn_migrate"
+STATE_DIR="/var/log/cdn_migrate_state"
+
+# --- COLORS ---
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+DIM='\033[2m'
+NC='\033[0m'
+
+# =============================================================================
+# HELPERS
+# =============================================================================
+
+log() {
+    local dir="$1"; shift
+    local msg="$*"
+    local ts
+    ts=$(date '+%Y-%m-%d %H:%M:%S')
+    echo "[${ts}] [${dir}] ${msg}" >> "${LOG_DIR}/${dir}.log"
+    echo -e "${DIM}[${ts}]${NC} ${CYAN}[${dir}]${NC} ${msg}"
+}
+
+log_main() {
+    local msg="$*"
+    local ts
+    ts=$(date '+%Y-%m-%d %H:%M:%S')
+    echo "[${ts}] ${msg}" >> "${LOG_DIR}/main.log"
+    echo -e "${DIM}[${ts}]${NC} ${BOLD}[MAIN]${NC} ${msg}"
+}
+
+log_error() {
+    local msg="$*"
+    echo -e "${RED}ERROR: ${msg}${NC}" >&2
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: ${msg}" >> "${LOG_DIR}/main.log"
+}
+
+notify_slack() {
+    local msg="$1"
+    local encoded
+    encoded=$(python3 -c "import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1]))" "$msg" 2>/dev/null \
+        || echo "$msg" | sed 's/ /%20/g; s/#/%23/g; s/:/%3A/g')
+    [[ -n "$SLACK_BASE" ]] || return 0
+    curl -sf "${SLACK_BASE}/${encoded}" > /dev/null 2>&1
+}
+
+ssh_cmd() {
+    ssh -i "${SSH_KEY}" -p "${SSH_PORT}" \
+        -o StrictHostKeyChecking=accept-new \
+        -o ConnectTimeout=30 \
+        -o ServerAliveInterval=60 \
+        -o ServerAliveCountMax=5 \
+        "${SOURCE_USER}@${SOURCE_HOST}" "$@"
+}
+
+in_time_window() {
+    local hour
+    hour=$(TZ="${TZ_NAME}" date +%H)
+    hour=$((10#$hour))
+    if [[ $HOUR_START -gt $HOUR_END ]]; then
+        [[ $hour -ge $HOUR_START || $hour -lt $HOUR_END ]]
+    else
+        [[ $hour -ge $HOUR_START && $hour -lt $HOUR_END ]]
+    fi
+}
+
+wait_for_window() {
+    local dir="$1"
+    local notified=0
+    while ! in_time_window; do
+        if [[ $notified -eq 0 ]]; then
+            local next_start
+            next_start=$(TZ="${TZ_NAME}" date -d "today ${HOUR_START}:00" '+%H:%M' 2>/dev/null || echo "${HOUR_START}:00")
+            log "$dir" "Outside time window, waiting until ${HOUR_START}:00 EET..."
+            state_set_status "$dir" "paused"
+            notified=1
+        fi
+        sleep 60
+    done
+    if [[ $notified -eq 1 ]]; then
+        log "$dir" "Time window opened, resuming..."
+    fi
+}
+
+format_duration() {
+    local secs=$1
+    local d=$((secs/86400))
+    local h=$(( (secs%86400)/3600 ))
+    local m=$(( (secs%3600)/60 ))
+    if [[ $d -gt 0 ]]; then
+        echo "${d}d ${h}h ${m}m"
+    elif [[ $h -gt 0 ]]; then
+        echo "${h}h ${m}m"
+    else
+        echo "${m}m"
+    fi
+}
+
+format_bytes() {
+    local bytes=$1
+    [[ -z "$bytes" ]] && bytes=0
+    [[ $bytes =~ ^[0-9]+$ ]] || bytes=0
+    if [[ $bytes -ge 1099511627776 ]]; then
+        awk "BEGIN {printf \"%.2fTB\", $bytes/1099511627776}"
+    elif [[ $bytes -ge 1073741824 ]]; then
+        awk "BEGIN {printf \"%.2fGB\", $bytes/1073741824}"
+    elif [[ $bytes -ge 1048576 ]]; then
+        awk "BEGIN {printf \"%.2fMB\", $bytes/1048576}"
+    else
+        echo "${bytes}B"
+    fi
+}
+
+# =============================================================================
+# STATE MANAGEMENT
+# State files in STATE_DIR/<dir>/:
+#   status    - idle|running|sync2|paused|done|failed
+#   attempt   - attempt counter
+#   pass      - 1 or 2
+#   pid       - rsync PID
+#   start_ts  - migration start timestamp
+#   pass2_ts  - pass2 start timestamp
+#   done_ts   - completion timestamp
+#   last_speed - last known speed string
+#   last_progress - last known progress string
+#   transferred - bytes transferred
+# =============================================================================
+
+state_dir() {
+    echo "${STATE_DIR}/$1"
+}
+
+state_init() {
+    local dir="$1"
+    mkdir -p "$(state_dir "$dir")" || {
+        log_error "Cannot create state directory for $dir"
+        return 1
+    }
+    [[ -f "$(state_dir "$dir")/status" ]] || echo "idle" > "$(state_dir "$dir")/status"
+    [[ -f "$(state_dir "$dir")/attempt" ]] || echo "0" > "$(state_dir "$dir")/attempt"
+    [[ -f "$(state_dir "$dir")/pass" ]] || echo "1" > "$(state_dir "$dir")/pass"
+    [[ -f "$(state_dir "$dir")/start_ts" ]] || date +%s > "$(state_dir "$dir")/start_ts"
+}
+
+state_set_value() {
+    local dir="$1" key="$2" val="$3"
+    echo "$val" > "$(state_dir "$dir")/${key}"
+}
+
+state_set_status() {
+    local dir="$1" status="$2"
+    echo "$status" > "$(state_dir "$dir")/status"
+}
+
+state_get() {
+    local dir="$1" key="$2"
+    local f="$(state_dir "$dir")/${key}"
+    [[ -f "$f" ]] && cat "$f" || echo ""
+}
+
+state_inc() {
+    local dir="$1" key="$2"
+    local val
+    val=$(state_get "$dir" "$key")
+    val=${val:-0}
+    echo $((val+1)) > "$(state_dir "$dir")/${key}"
+}
+
+# =============================================================================
+# PROGRESS PARSER
+# Runs in background, tails rsync log and updates state speed/progress
+# =============================================================================
+
+progress_watcher() {
+    local dir="$1"
+    local log_file="${LOG_DIR}/${dir}.log"
+
+    tail -f "$log_file" 2>/dev/null | while read -r line; do
+        if echo "$line" | grep -qE '[0-9]+%.*[0-9]+\.[0-9]+.B/s'; then
+            local speed progress
+            speed=$(echo "$line" | grep -oE '[0-9]+\.[0-9]+.B/s' | tail -1)
+            progress=$(echo "$line" | grep -oE '[0-9]+%' | tail -1)
+            [[ -n "$speed" ]] && echo "$speed" > "$(state_dir "$dir")/last_speed"
+            [[ -n "$progress" ]] && echo "$progress" > "$(state_dir "$dir")/last_progress"
+        fi
+        if echo "$line" | grep -qE '^Total transferred file size:'; then
+            local bytes
+            bytes=$(echo "$line" | grep -oE '[0-9,]+' | tr -d ',' | head -1)
+            [[ -n "$bytes" ]] && state_set_value "$dir" "transferred" "$bytes"
+        fi
+    done
+}
+
+# =============================================================================
+# WATCHDOG
+# Checks if rsync PID is alive; if not — triggers restart
+# =============================================================================
+
+window_enforcer() {
+    local dir="$1"
+    while true; do
+        sleep 30
+        local status
+        status=$(state_get "$dir" "status")
+        [[ "$status" == "done" || "$status" == "failed" ]] && break
+
+        if [[ "$status" == "running" || "$status" == "sync2" ]]; then
+            if ! in_time_window; then
+                local pid
+                pid=$(state_get "$dir" "pid")
+                if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+                    log "$dir" "ENFORCER: time window closed, killing rsync pid $pid"
+                    kill -9 "$pid" 2>/dev/null
+                fi
+            fi
+        fi
+    done
+}
+
+# =============================================================================
+# RSYNC RUNNER
+# =============================================================================
+
+run_rsync() {
+    local dir="$1"
+    local pass="$2"
+    local log_file="${LOG_DIR}/${dir}.log"
+
+    local bw_opt=""
+    [[ $BWLIMIT -gt 0 ]] && bw_opt="--bwlimit=${BWLIMIT}"
+
+    mkdir -p "${BASE_DST}/${dir}" || return 1
+
+    local extra_opts=""
+    [[ "$pass" == "2" && "$FINAL_CHECKSUM" == "1" ]] && extra_opts="--checksum"
+
+    rsync -a --partial --append-verify --info=progress2,stats2 --human-readable \
+        $bw_opt $extra_opts \
+        -e "ssh -i ${SSH_KEY} -p ${SSH_PORT} -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 -o ServerAliveInterval=60 -o ServerAliveCountMax=5" \
+        "${SOURCE_USER}@${SOURCE_HOST}:${BASE_SRC}/${dir}/" \
+        "${BASE_DST}/${dir}/" \
+        >> "$log_file" 2>&1
+}
+
+# =============================================================================
+# MAIN TRANSFER LOOP (per directory)
+# =============================================================================
+
+transfer_dir() {
+    local dir="$1"
+    local log_file="${LOG_DIR}/${dir}.log"
+
+    state_init "$dir" || return 1
+
+    if [[ "$(state_get "$dir" "status")" == "done" ]]; then
+        log "$dir" "Already completed, skipping"
+        return 0
+    fi
+
+    window_enforcer "$dir" &
+    local enforcer_pid=$!
+
+    progress_watcher "$dir" &
+    local watcher_pid=$!
+
+    local pass=1
+    local start_ts
+    start_ts=$(state_get "$dir" "start_ts")
+
+    log "$dir" "=== Transfer started (Pass 1) ==="
+
+    while true; do
+        wait_for_window "$dir"
+
+        local attempt
+        attempt=$(state_get "$dir" "attempt")
+        attempt=$((attempt+1))
+        state_set_value "$dir" "attempt" "$attempt"
+
+        local status_label="running"
+        [[ $pass -eq 2 ]] && status_label="sync2"
+        state_set_status "$dir" "$status_label"
+        state_set_value "$dir" "pass" "$pass"
+
+        log "$dir" "Pass ${pass}, attempt #${attempt} starting..."
+
+        run_rsync "$dir" "$pass" &
+        local rsync_pid=$!
+        state_set_value "$dir" "pid" "$rsync_pid"
+
+        wait "$rsync_pid"
+        local exit_code=$?
+
+        if [[ $exit_code -eq 0 ]]; then
+            if [[ $pass -eq 1 ]]; then
+                local elapsed=$(( $(date +%s) - start_ts ))
+                local transferred
+                transferred=$(state_get "$dir" "transferred")
+                transferred=${transferred:-0}
+                [[ $transferred =~ ^[0-9]+$ ]] || transferred=0
+                local size_str=""
+                [[ $transferred -gt 0 ]] && size_str=" ($(format_bytes "$transferred"))"
+
+                log "$dir" "Pass 1 DONE in $(format_duration $elapsed)${size_str} — starting final sync (Pass 2)"
+                notify_slack "CDN migrate: ${dir} pass 1 done in $(format_duration $elapsed)${size_str} — starting final sync"
+
+                state_set_value "$dir" "pass2_ts" "$(date +%s)"
+                pass=2
+                state_set_status "$dir" "sync2"
+                continue
+            else
+                local total_elapsed=$(( $(date +%s) - start_ts ))
+                local transferred
+                transferred=$(state_get "$dir" "transferred")
+                transferred=${transferred:-0}
+                [[ $transferred =~ ^[0-9]+$ ]] || transferred=0
+                local size_str=""
+                [[ $transferred -gt 0 ]] && size_str=" ($(format_bytes "$transferred"))"
+
+                state_set_status "$dir" "done"
+                state_set_value "$dir" "done_ts" "$(date +%s)"
+
+                log "$dir" "=== FULLY DONE in $(format_duration $total_elapsed)${size_str} ==="
+                notify_slack "CDN migrate: ${dir} FULLY DONE in $(format_duration $total_elapsed)${size_str}"
+
+                kill -9 "$watcher_pid" 2>/dev/null
+                kill -9 "$enforcer_pid" 2>/dev/null
+                return 0
+            fi
+        else
+            log "$dir" "rsync exited with code ${exit_code}"
+
+            if ! in_time_window; then
+                log "$dir" "Outside time window after rsync exit"
+                state_set_status "$dir" "paused"
+                wait_for_window "$dir"
+            else
+                log "$dir" "Will retry in 60s..."
+                sleep 60
+            fi
+        fi
+    done
+}
+
+# =============================================================================
+# DRY RUN
+# =============================================================================
+
+cmd_dry_run() {
+    echo -e "\n${BOLD}=== DRY RUN MODE ===${NC}\n"
+
+    echo -e "${CYAN}Testing SSH connection...${NC}"
+    if ssh_cmd "echo OK" 2>/dev/null | grep -q "OK"; then
+        echo -e "${GREEN}✓ SSH connection successful${NC}"
+    else
+        log_error "SSH connection FAILED — check SOURCE_HOST, SSH_KEY, SSH_PORT"
+        exit 1
+    fi
+
+    echo ""
+    echo -e "${CYAN}Estimating source sizes...${NC}\n"
+
+    local total_bytes=0
+    printf "${BOLD}%-30s %12s %10s${NC}\n" "Directory" "Size" "Files"
+    printf '%s\n' "------------------------------------------------------------"
+
+    for dir in "${DIRS[@]}"; do
+        local result
+        result=$(ssh_cmd "du -sb ${BASE_SRC}/${dir}/ 2>/dev/null && find ${BASE_SRC}/${dir}/ -type f 2>/dev/null | wc -l")
+        local bytes files
+        bytes=$(echo "$result" | head -1 | awk '{print $1}')
+        files=$(echo "$result" | tail -1 | tr -d ' ')
+
+        bytes=${bytes:-0}
+        [[ $bytes =~ ^[0-9]+$ ]] || bytes=0
+        files=${files:-0}
+        [[ $files =~ ^[0-9]+$ ]] || files=0
+
+        total_bytes=$((total_bytes + bytes))
+        printf "%-30s %12s %10s files\n" "$dir" "$(format_bytes "$bytes")" "$files"
+    done
+
+    printf '%s\n' "------------------------------------------------------------"
+    printf "${BOLD}%-30s %12s${NC}\n\n" "TOTAL" "$(format_bytes "$total_bytes")"
+
+    echo -e "${CYAN}Transfer time estimates:${NC}"
+    local speeds=(52428800 104857600 524288000 1073741824)
+    local labels=("50 MB/s" "100 MB/s" "500 MB/s" "1 GB/s")
+    for i in "${!speeds[@]}"; do
+        local secs=$((total_bytes / speeds[i]))
+        printf "  %-10s → %s\n" "${labels[$i]}" "$(format_duration $secs)"
+    done
+
+    echo ""
+    echo -e "${CYAN}Time window:${NC} ${HOUR_START}:00 – ${HOUR_END}:00 EET"
+    local now_hour
+    now_hour=$(TZ="${TZ_NAME}" date +%H)
+    if in_time_window; then
+        echo -e "${GREEN}✓ Currently INSIDE time window (now: ${now_hour}:xx EET)${NC}"
+    else
+        echo -e "${YELLOW}⚠ Currently OUTSIDE time window (now: ${now_hour}:xx EET)${NC}"
+    fi
+    echo ""
+}
+
+# =============================================================================
+# STATUS DASHBOARD
+# =============================================================================
+
+cmd_status() {
+    clear
+    local now
+    now=$(date '+%Y-%m-%d %H:%M:%S')
+    local eet_now
+    eet_now=$(TZ="${TZ_NAME}" date '+%H:%M EET')
+
+    echo -e "${BOLD}╔══════════════════════════════════════════════════════════════════════════════╗${NC}"
+    printf "${BOLD}║${NC}  CDN Migration Dashboard  ${DIM}%-25s${NC}  ${CYAN}%s${NC}  ${BOLD}║${NC}\n" "$now" "$eet_now"
+    echo -e "${BOLD}╠══════════════════════════╦═══════════╦═══════╦════════╦══════════╦══════════╣${NC}"
+    printf "${BOLD}║${NC} %-24s ${BOLD}║${NC} %-9s ${BOLD}║${NC} %-5s ${BOLD}║${NC} %-6s ${BOLD}║${NC} %-8s ${BOLD}║${NC} %-8s ${BOLD}║${NC}\n" \
+        "Directory" "Status" "Pass" "Tries" "Speed" "Elapsed"
+    echo -e "${BOLD}╠══════════════════════════╬═══════════╬═══════╬════════╬══════════╬══════════╣${NC}"
+
+    local all_done=true
+
+    for dir in "${DIRS[@]}"; do
+        local status pass attempt speed progress elapsed_str
+        status=$(state_get "$dir" "status")
+        pass=$(state_get "$dir" "pass")
+        attempt=$(state_get "$dir" "attempt")
+        speed=$(state_get "$dir" "last_speed")
+        progress=$(state_get "$dir" "last_progress")
+        local start_ts
+        start_ts=$(state_get "$dir" "start_ts")
+
+        pass=${pass:-1}
+        attempt=${attempt:-0}
+        speed=${speed:--}
+        progress=${progress:--}
+
+        if [[ -n "$start_ts" && "$start_ts" != "" ]]; then
+            local elapsed=$(( $(date +%s) - start_ts ))
+            elapsed_str=$(format_duration $elapsed)
+        else
+            elapsed_str="-"
+        fi
+
+        local status_colored
+        case "$status" in
+            done)    status_colored="${GREEN}✓ DONE    ${NC}"; ;;
+            running) status_colored="${BLUE}● ACTIVE  ${NC}"; all_done=false ;;
+            sync2)   status_colored="${CYAN}⟳ SYNC2   ${NC}"; all_done=false ;;
+            paused)  status_colored="${YELLOW}◷ PAUSED  ${NC}"; all_done=false ;;
+            failed)  status_colored="${RED}✗ FAILED  ${NC}"; all_done=false ;;
+            *)       status_colored="${DIM}  IDLE    ${NC}"; all_done=false ;;
+        esac
+
+        printf "${BOLD}║${NC} %-24s ${BOLD}║${NC} %b ${BOLD}║${NC} %-5s ${BOLD}║${NC} %-6s ${BOLD}║${NC} %-8s ${BOLD}║${NC} %-8s ${BOLD}║${NC}\n" \
+            "$dir" "$status_colored" "p${pass}" "$attempt" "$speed" "$elapsed_str"
+    done
+
+    echo -e "${BOLD}╚══════════════════════════╩═══════════╩═══════╩════════╩══════════╩══════════╝${NC}"
+
+    echo ""
+    if in_time_window; then
+        echo -e "  Time window: ${GREEN}● OPEN${NC} (${HOUR_START}:00 – ${HOUR_END}:00 EET)"
+    else
+        local now_h
+        now_h=$(TZ="${TZ_NAME}" date +%H | sed 's/^0//')
+        echo -e "  Time window: ${YELLOW}● CLOSED${NC} (${HOUR_START}:00 – ${HOUR_END}:00 EET, now ${eet_now})"
+    fi
+
+    echo ""
+    for dir in "${DIRS[@]}"; do
+        local status
+        status=$(state_get "$dir" "status")
+        if [[ "$status" == "running" || "$status" == "sync2" ]]; then
+            echo -e "  ${CYAN}[${dir}]${NC} last activity:"
+            tail -3 "${LOG_DIR}/${dir}.log" 2>/dev/null | sed 's/^/    /'
+            echo ""
+        fi
+    done
+
+    if $all_done; then
+        echo -e "  ${GREEN}${BOLD}ALL DIRECTORIES COMPLETED ✓${NC}"
+    fi
+}
+
+# =============================================================================
+# ENTRY POINT
+# =============================================================================
+
+case "${1:-}" in
+    status)
+        cmd_status
+        exit 0
+        ;;
+    --dry-run)
+        cmd_dry_run
+        exit 0
+        ;;
+    watch)
+        while true; do
+            cmd_status
+            echo -e "\n  ${DIM}Auto-refresh every 10s — Ctrl+C to exit${NC}"
+            sleep 10
+        done
+        ;;
+esac
+
+# --- START MIGRATION ---
+mkdir -p "$LOG_DIR" "$STATE_DIR" || {
+    log_error "Cannot create log/state directories. Check permissions."
+    exit 1
+}
+
+log_main "=== CDN Migration started ==="
+log_main "Source: ${SOURCE_USER}@${SOURCE_HOST}:${BASE_SRC}"
+log_main "Target: ${BASE_DST}"
+log_main "Directories: ${DIRS[*]}"
+log_main "Time window: ${HOUR_START}:00 – ${HOUR_END}:00 EET"
+[[ $BWLIMIT -gt 0 ]] && log_main "Bandwidth limit: ${BWLIMIT} KB/s" || log_main "Bandwidth limit: unlimited"
+
+MIGRATION_START=$(date +%s)
+
+pids=()
+for dir in "${DIRS[@]}"; do
+    mkdir -p "$(state_dir "$dir")" || {
+        log_error "Cannot create state directory for $dir"
+        continue
+    }
+    state_init "$dir" || continue
+    transfer_dir "$dir" &
+    pids+=($!)
+    log_main "Launched transfer for: ${dir} (pid $!)"
+    sleep 1
+done
+
+log_main "All transfers launched. Waiting for completion..."
+log_main "Run './migration.sh watch' in another window for live dashboard"
+
+# Wait for all transfer workers. These PIDs are children of this shell, so wait
+# must run in this shell; running "wait" inside "bash -c" cannot see them.
+failed_dirs=()
+for i in "${!pids[@]}"; do
+    wait "${pids[$i]}"
+    rc=$?
+    dir="${DIRS[$i]}"
+    if [[ $rc -ne 0 ]]; then
+        if [[ $rc -eq 124 ]]; then
+            log_error "Timeout waiting for ${dir} (48h limit reached)"
+        fi
+        failed_dirs+=("$dir")
+    fi
+done
+
+# Final summary
+TOTAL_ELAPSED=$(( $(date +%s) - MIGRATION_START ))
+ELAPSED_STR=$(format_duration $TOTAL_ELAPSED)
+
+if [[ ${#failed_dirs[@]} -eq 0 ]]; then
+    log_main "=== ALL DONE in ${ELAPSED_STR} ==="
+
+    summary=""
+    for dir in "${DIRS[@]}"; do
+        local_start=$(state_get "$dir" "start_ts")
+        local_done=$(state_get "$dir" "done_ts")
+        if [[ -n "$local_start" && -n "$local_done" ]]; then
+            d_elapsed=$(( local_done - local_start ))
+            summary="${summary} | ${dir}: $(format_duration $d_elapsed)"
+        fi
+    done
+
+    notify_slack "CDN migrate: ALL DONE in ${ELAPSED_STR}${summary}"
+else
+    failed_str=$(IFS=','; echo "${failed_dirs[*]}")
+    log_main "=== FINISHED WITH ERRORS in ${ELAPSED_STR} — failed: ${failed_str} ==="
+fi

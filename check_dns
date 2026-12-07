@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+#
+# check_dns — show delegation and resolve a domain across major public resolvers.
+#
+# Usage: check_dns <domain>
+
+set -u
+
+domain="${1-}"
+if [ -z "$domain" ]; then
+	echo -e "\t$(tput setaf 6)Please enter a domain$(tput sgr0)"
+	exit 1
+fi
+
+DIG_OPTS=(+time=2 +tries=1 +short)
+
+echo -e "\n\t$(tput setaf 6)Checking DNS records for the domain $(tput setaf 7)$domain$(tput sgr0)\n"
+
+# Walk up the labels until a zone actually holds NS records. This handles
+# sub-domains (matrix.rmite.xyz) whose delegation lives at the parent zone.
+zone="$domain"
+nsservers=""
+while [ -n "$zone" ]; do
+	nsservers=$(dig +short -t ns "$zone" | sed -e 's/\.$//')
+	[ -n "$nsservers" ] && break
+	case "$zone" in
+		*.*) zone="${zone#*.}" ;;
+		*) zone=""; break ;;
+	esac
+done
+echo -e "$(tput setaf 3)\tZone\t$zone\n$(tput sgr0)"
+
+if [ -z "$nsservers" ]; then
+	echo -e "$(tput setaf 2)Domain $domain was not delegated to any NS servers.\n\n$(tput setaf 3)\tWhois Information:$(tput setaf 6)\n"
+	whois "$domain" | perl -pe 's/(Domain Status: serverHold https:\/\/icann.org\/epp#serverHold)/\n\t$1\n/'
+	echo -e "$(tput sgr0)\n"
+	exit 0
+fi
+
+echo -e "$(tput setaf 2)Domain $domain delegated to the NS servers:\n$(tput setaf 3)$nsservers$(tput sgr0)\n"
+
+echo "$nsservers" | while read -r ns; do
+	[ -z "$ns" ] && continue
+	answer=$(dig "${DIG_OPTS[@]}" @"$ns" "$domain" | tr '\n' ' ')
+	printf "$(tput setaf 2)NS-server %s return:\t$(tput setaf 3)%s$(tput sgr0)\n" "$ns" "$answer"
+done
+
+echo -e "\n\t\t\t- - -\n"
+echo -e "\t$(tput setaf 6)Resolving via public DNS:$(tput sgr0)\n"
+
+# Query one group of resolvers. Each entry: "IP|Provider".
+query_group() {
+	local title="$1"; shift
+	echo -e "\t$(tput setaf 5)${title}:$(tput sgr0)"
+	local entry ip name answer
+	for entry in "$@"; do
+		ip="${entry%%|*}"
+		name="${entry#*|}"
+		answer=$(dig "${DIG_OPTS[@]}" "$domain" @"$ip" 2>/dev/null | grep -v '^;;' | tr '\n' ' ')
+		[ -z "${answer// /}" ] && answer="$(tput setaf 1)(no response)$(tput sgr0)"
+		printf "\t\t%-20s %-18s %s\n" "$name" "$ip" "$answer"
+	done
+	echo ""
+}
+
+query_group "General / Fast" \
+	"1.1.1.1|Cloudflare" \
+	"1.0.0.1|Cloudflare" \
+	"8.8.8.8|Google" \
+	"8.8.4.4|Google" \
+	"9.9.9.9|Quad9" \
+	"149.112.112.112|Quad9" \
+	"208.67.222.222|OpenDNS" \
+	"208.67.220.220|OpenDNS" \
+	"77.88.8.8|Yandex" \
+	"77.88.8.1|Yandex"
+
+query_group "Security (malware/phishing filtering)" \
+	"1.1.1.2|Cloudflare" \
+	"9.9.9.9|Quad9" \
+	"94.140.14.14|AdGuard" \
+	"185.228.168.9|CleanBrowsing" \
+	"76.76.2.1|ControlD" \
+	"8.26.56.26|Comodo Secure" \
+	"77.88.8.88|Yandex Safe"
+
+query_group "Family (adult content filtering)" \
+	"1.1.1.3|Cloudflare" \
+	"94.140.14.15|AdGuard Family" \
+	"185.228.168.168|CleanBrowsing" \
+	"208.67.222.123|OpenDNS FamilyShield" \
+	"77.88.8.7|Yandex Family"
+
+query_group "Privacy / No-log" \
+	"194.242.2.2|Mullvad" \
+	"193.110.81.0|dns0.eu" \
+	"185.222.222.222|DNS.SB" \
+	"89.233.43.71|UncensoredDNS"
+
+query_group "Other reliable" \
+	"4.2.2.1|Level3" \
+	"4.2.2.2|Level3" \
+	"84.200.69.80|DNS.Watch" \
+	"84.200.70.40|DNS.Watch" \
+	"74.82.42.42|Hurricane Electric"

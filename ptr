@@ -1,0 +1,18 @@
+#!/bin/bash
+# PTR lookup for an IP, forward check of the PTR name, Spamhaus DBL check, SMTP banner on port 25.
+[ -z "$1" ] && { echo "Usage: ptr <ip>"; exit 1; }
+
+ip=$1
+rdns=$(dig -x "$ip" +short | sed 's/\.$//')
+echo "${ip} => ${rdns}"
+[ -z "$rdns" ] && exit 0
+
+domainip=$(dig "$rdns" +short | sed 's/\.$//')
+echo -e "${rdns} => ${domainip}\n"
+
+if [[ -n $(dig "${rdns}.dbl.spamhaus.org" +short) ]]; then
+	echo -e "\tDomain ${rdns} is listed in Spamhaus DBL\n"
+fi
+
+TIMEOUT=$(command -v gtimeout || command -v timeout)
+sleep 1 | $TIMEOUT 3 telnet "$ip" 25
